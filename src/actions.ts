@@ -2,6 +2,13 @@ import type ModuleInstance from './main.js'
 import type { CompanionActionDefinitions } from '@companion-module/base'
 import { choicesForSortedFromInstance, optionId, prettyLevelLabel } from './util.js'
 
+// A route sent while the router is unreachable is dropped, so say so rather than fail silently
+function sendRoute(self: ModuleInstance, cmd: string): boolean {
+	const sent = self.sendLine(cmd)
+	if (!sent) self.log('warn', `Not connected to the router, did not send: ${cmd}`)
+	return sent
+}
+
 export function UpdateActions(self: ModuleInstance): void {
 	const actions: CompanionActionDefinitions = {}
 
@@ -39,7 +46,7 @@ export function UpdateActions(self: ModuleInstance): void {
 			callback: ({ options }) => {
 				const source = optionId(options.source)
 				const destination = optionId(options.destination)
-				self.sendLine(`x ${level} ${source} ${destination}`)
+				sendRoute(self, `x ${level} ${source} ${destination}`)
 				self.bumpFeedbacks()
 			},
 		}
@@ -80,7 +87,7 @@ export function UpdateActions(self: ModuleInstance): void {
 					})
 					self.bumpFeedbacks()
 				} else {
-					self.sendLine(`x ${level} ${src} ${self.selectedDest}`)
+					sendRoute(self, `x ${level} ${src} ${self.selectedDest}`)
 					self.bumpFeedbacks()
 				}
 			},
@@ -90,7 +97,8 @@ export function UpdateActions(self: ModuleInstance): void {
 			name: `Take (${levelNice})`,
 			options: [],
 			callback: () => {
-				if (self.queuedCmd) self.sendLine(self.queuedCmd)
+				// Keep the queued route when it was not sent, so it can be taken once the router is back
+				if (self.queuedCmd && !sendRoute(self, self.queuedCmd)) return
 				self.clearQueue()
 			},
 		}
