@@ -33,6 +33,11 @@ const NO_INPUT_LABELS = new Map<IoIndex, string>([
 	['o', 'Out of range'],
 ])
 
+const PING_INTERVAL_MS = 4000
+// The router answers every ping, so a connection that stays silent this long is dead, though TCP may not notice
+// for many minutes after a power cut or a pulled cable
+const REPLY_TIMEOUT_MS = 12000
+
 interface IoLabel {
 	name: string
 	long_name: string
@@ -62,6 +67,7 @@ interface RouterState {
 export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	private socket?: TCPHelper
 	private pingTimer?: NodeJS.Timeout
+	private lastReplyAt = 0
 	private xptTimer?: NodeJS.Timeout
 	private xptIdx = 0
 
@@ -175,6 +181,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			this.rxState = 'idle'
 			this.pendingValues = {}
 			this.pendingFeedbacks.clear()
+			this.lastReplyAt = performance.now()
 
 			this.updateStatus(InstanceStatus.Ok, 'Connected')
 
@@ -185,7 +192,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			this.startXptPoll()
 		})
 
-		this.socket.on('data', (buf) => this.onData(buf.toString('utf8')))
+		this.socket.on('data', (buf) => {
+			this.lastReplyAt = performance.now()
+			this.onData(buf.toString('utf8'))
+		})
 	}
 	private startXptPoll(): void {
 		this.stopXptPoll()
@@ -202,7 +212,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 	private pollCrosspoints(): void {
 		const levels = Object.keys(this.data.l)
-		if (levels.length === 0) return
+		if (levels.length === 0 || !this.socket?.isConnected) return
 
 		if (this.xptIdx >= levels.length) this.xptIdx = 0
 		const level = levels[this.xptIdx++]
@@ -212,7 +222,25 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 	private startPing(): void {
 		this.stopPing()
-		this.pingTimer = setInterval(() => this.sendLine('ping'), 4000)
+		this.pingTimer = setInterval(() => this.ping(), PING_INTERVAL_MS)
+	}
+
+	private ping(): void {
+		if (!this.socket?.isConnected) return
+		if (performance.now() - this.lastReplyAt < REPLY_TIMEOUT_MS) {
+			this.sendLine('ping')
+			return
+		}
+
+		this.log('warn', `No reply from the router for ${REPLY_TIMEOUT_MS / 1000} s, reconnecting`)
+		this.stopPing()
+		this.stopXptPoll()
+		// A reset discards routes still waiting in the send buffer, which a plain close would deliver late if the link
+		// came back. Resetting alone would leave TCPHelper reporting connected, so it is replaced as well.
+		this.socket._socket.resetAndDestroy()
+		this.socket.destroy()
+		this.updateStatus(InstanceStatus.ConnectionFailure, 'No reply from the router')
+		void this.initConnection()
 	}
 
 	private stopPing(): void {
@@ -220,8 +248,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.pingTimer = undefined
 	}
 
-	public sendLine = (line: string): void => {
-		this.socket?.send(`${line}\n\n`)
+	// Returns whether the line was sent
+	public sendLine = (line: string): boolean => {
+		// TCPHelper.send throws while the connection is down, which would crash the module from the ping and poll
+		// timers. Lines sent meanwhile are dropped, the connect handler reads the whole router state again.
+		if (!this.socket?.isConnected) return false
+		return this.socket.send(`${line}\n\n`)
 	}
 
 	private onData(chunk: string): void {
