@@ -221,7 +221,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	public sendLine = (line: string): void => {
-		this.socket?.send(`${line}\n\n`)
+		// TCPHelper.send throws while the connection is down, which would crash the module from the ping and poll
+		// timers. Lines sent meanwhile are dropped, the connect handler reads the whole router state again.
+		if (!this.socket?.isConnected) return
+		this.socket.send(`${line}\n\n`)
 	}
 
 	private onData(chunk: string): void {
